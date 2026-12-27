@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alpm::{Alpm, PackageReason, SigLevel};
@@ -10,6 +11,45 @@ use thiserror::Error;
 use crate::db::{DbError, StoredPackageState, apply_package_snapshot, load_stored_packages};
 
 const SOURCE_ALPM: &str = "collector:alpm";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PacmanDbFingerprint {
+    local_mtime: Option<SystemTime>,
+    local_entries: usize,
+    sync_dbs: Vec<(String, Option<SystemTime>, u64)>,
+}
+
+type InventoryCacheKey = (String, String);
+static LAST_PACMAN_FINGERPRINT: OnceLock<Mutex<HashMap<InventoryCacheKey, PacmanDbFingerprint>>> =
+    OnceLock::new();
+
+fn compute_pacman_db_fingerprint(pacman_db_path: &str) -> Option<PacmanDbFingerprint> {
+    let db_root = Path::new(pacman_db_path);
+    let local_dir = db_root.join("local");
+    let local_mtime = std::fs::metadata(&local_dir).ok()?.modified().ok();
+    let local_entries = std::fs::read_dir(&local_dir).ok()?.count();
+
+    let mut sync_dbs = Vec::new();
+    let sync_dir = db_root.join("sync");
+    if let Ok(entries) = std::fs::read_dir(&sync_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("db")
+                && let Some(name) = path.file_name().and_then(|s| s.to_str())
+                && let Ok(meta) = entry.metadata()
+            {
+                sync_dbs.push((name.to_string(), meta.modified().ok(), meta.len()));
+            }
+        }
+        sync_dbs.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    Some(PacmanDbFingerprint {
+        local_mtime,
+        local_entries,
+        sync_dbs,
+    })
+}
 
 #[derive(Debug, Error)]
 pub enum InventoryError {
@@ -59,12 +99,18 @@ pub struct InventoryRunStats {
     pub events: Vec<NewEvent>,
 }
 
-/// Reads the local ALPM database and sync DBs to classify repo vs. foreign packages.
+/// Reads the local ALPM database and sync DBs to classify repo vs. foreign packages,
+/// skipping expensive `pkg.files()` extraction for packages whose metadata matches `previous`.
 pub fn read_alpm_inventory(
     root_dir: &str,
     pacman_db_path: &str,
+    previous: Option<&[StoredPackageState]>,
 ) -> Result<Vec<PackageSnapshot>, InventoryError> {
     let alpm = Alpm::new(root_dir, pacman_db_path)?;
+
+    let local_db = alpm.localdb();
+    let local_pkgs = local_db.pkgs();
+    let local_names: HashSet<&str> = local_pkgs.iter().map(|p| p.name()).collect();
 
     // Register every *.db file in <pacman_db_path>/sync so we know official/configured repos.
     let sync_dir = Path::new(pacman_db_path).join("sync");
@@ -86,23 +132,29 @@ pub fn read_alpm_inventory(
         }
     }
 
-    // Build lookup map: package name -> first matching sync repo name.
-    let mut repo_by_pkg: HashMap<String, String> = HashMap::new();
+    // Build lookup map only for installed package names to avoid allocating entries for all sync pkgs.
+    let mut repo_by_pkg: HashMap<String, String> = HashMap::with_capacity(local_names.len());
     for db in alpm.syncdbs() {
         let repo_name = db.name().to_string();
         for pkg in db.pkgs() {
-            repo_by_pkg
-                .entry(pkg.name().to_string())
-                .or_insert_with(|| repo_name.clone());
+            let pkg_name = pkg.name();
+            if local_names.contains(pkg_name) {
+                repo_by_pkg
+                    .entry(pkg_name.to_string())
+                    .or_insert_with(|| repo_name.clone());
+            }
         }
     }
 
-    let local_db = alpm.localdb();
-    let local_pkgs = local_db.pkgs();
+    let prev_map: HashMap<&str, &StoredPackageState> = previous
+        .map(|slice| slice.iter().map(|p| (p.name.as_str(), p)).collect())
+        .unwrap_or_default();
+
     let mut snapshots = Vec::with_capacity(local_pkgs.len());
 
     for pkg in local_pkgs {
         let name = pkg.name().to_string();
+        let version = pkg.version().to_string();
         let repo = repo_by_pkg.get(&name).cloned();
         let is_foreign = repo.is_none();
         let reason = match pkg.reason() {
@@ -110,16 +162,27 @@ pub fn read_alpm_inventory(
             PackageReason::Depend => InstallReason::Dependency,
         };
         let install_date = pkg.install_date().map(|secs| secs * 1000);
-        let files = pkg
-            .files()
-            .files()
-            .iter()
-            .map(|f| String::from_utf8_lossy(f.name()).into_owned())
-            .collect();
+
+        let unchanged = prev_map.get(name.as_str()).is_some_and(|prev| {
+            prev.version == version
+                && prev.repo == repo
+                && prev.is_foreign == is_foreign
+                && prev.reason == reason
+        });
+
+        let files = if unchanged {
+            Vec::new()
+        } else {
+            pkg.files()
+                .files()
+                .iter()
+                .map(|f| String::from_utf8_lossy(f.name()).into_owned())
+                .collect()
+        };
 
         snapshots.push(PackageSnapshot {
             name,
-            version: pkg.version().to_string(),
+            version,
             repo,
             is_foreign,
             install_date,
@@ -265,18 +328,54 @@ pub async fn run_inventory_once(
     pacman_db_path: &str,
 ) -> Result<InventoryRunStats, InventoryError> {
     let start = std::time::Instant::now();
-    let root = root_dir.to_string();
-    let db = pacman_db_path.to_string();
-
-    // ALPM calls are synchronous FFI; run on blocking pool to keep Tokio runtime responsive.
-    let current = tokio::task::spawn_blocking(move || read_alpm_inventory(&root, &db))
-        .await
-        .map_err(|err| {
-            InventoryError::Io("spawn_blocking".to_string(), std::io::Error::other(err))
-        })??;
-
     let previous = load_stored_packages(pool).await?;
     let now_ms = current_unix_ms();
+
+    let cache_key = (root_dir.to_string(), pacman_db_path.to_string());
+    let current_fp = compute_pacman_db_fingerprint(pacman_db_path);
+
+    if !previous.is_empty()
+        && let Some(ref fp) = current_fp
+    {
+        let unchanged_db = LAST_PACMAN_FINGERPRINT
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&cache_key).cloned())
+            .is_some_and(|prev_fp| prev_fp == *fp);
+
+        if unchanged_db {
+            sqlx::query("UPDATE packages SET last_seen_at = ?")
+                .bind(now_ms)
+                .execute(pool)
+                .await
+                .map_err(DbError::from)?;
+            let foreign_packages = previous.iter().filter(|p| p.is_foreign).count();
+            return Ok(InventoryRunStats {
+                total_packages: previous.len(),
+                foreign_packages,
+                installed: 0,
+                removed: 0,
+                upgraded: 0,
+                elapsed_ms: start.elapsed().as_millis(),
+                events: Vec::new(),
+            });
+        }
+    }
+
+    let root = root_dir.to_string();
+    let db = pacman_db_path.to_string();
+    let previous_for_alpm = previous.clone();
+
+    // ALPM calls are synchronous FFI; run on blocking pool to keep Tokio runtime responsive.
+    let current = tokio::task::spawn_blocking(move || {
+        read_alpm_inventory(&root, &db, Some(&previous_for_alpm))
+    })
+    .await
+    .map_err(|err| {
+        InventoryError::Io("spawn_blocking".to_string(), std::io::Error::other(err))
+    })??;
+
     let diff = compute_package_diff(&previous, &current, now_ms);
 
     apply_package_snapshot(
@@ -288,6 +387,14 @@ pub async fn run_inventory_once(
         now_ms,
     )
     .await?;
+
+    if let Some(fp) = current_fp
+        && let Ok(mut map) = LAST_PACMAN_FINGERPRINT
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+    {
+        map.insert(cache_key, fp);
+    }
 
     let foreign_packages = current.iter().filter(|p| p.is_foreign).count();
 

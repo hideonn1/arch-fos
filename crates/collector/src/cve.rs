@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arch_fos_common::Severity;
-use reqwest::header::{ETAG, IF_NONE_MATCH, LAST_MODIFIED};
+use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::SqlitePool;
@@ -13,6 +13,7 @@ use crate::db::{NewFinding, upsert_finding_respecting_suppression};
 
 const SECURITY_TRACKER_URL: &str = "https://security.archlinux.org/issues/all.json";
 const FEED_NAME: &str = "arch-security-tracker";
+const CVE_CACHE_TTL_MS: i64 = 60 * 60 * 1000;
 
 /// Minimal subset of an Arch Security Tracker advisory group entry (`issues/all.json`).
 #[derive(Debug, Clone, Deserialize)]
@@ -109,22 +110,26 @@ pub fn match_advisories_against_packages(
     findings
 }
 
-/// Syncs `security.archlinux.org/issues/all.json` with `If-None-Match` ETag caching and evaluates CVEs.
+/// Syncs `security.archlinux.org/issues/all.json` with TTL + `If-None-Match` caching and evaluates CVEs.
 pub async fn run_cve_check_once(
     pool: &SqlitePool,
     offline: bool,
 ) -> Result<CveRunStats, Box<dyn std::error::Error + Send + Sync>> {
     let now_ms = current_unix_ms();
-    let cached: Option<(Option<String>, String)> =
-        sqlx::query_as("SELECT etag, payload FROM feed_cache WHERE feed_name = ?")
-            .bind(FEED_NAME)
-            .fetch_optional(pool)
-            .await?;
+    let cached: Option<(Option<String>, Option<String>, i64, String)> = sqlx::query_as(
+        "SELECT etag, last_modified, last_synced_at, payload FROM feed_cache WHERE feed_name = ?",
+    )
+    .bind(FEED_NAME)
+    .fetch_optional(pool)
+    .await?;
 
-    let (cached_etag, cached_payload) = cached.unwrap_or((None, String::new()));
+    let (cached_etag, cached_last_mod, last_synced_at, cached_payload) =
+        cached.unwrap_or((None, None, 0, String::new()));
     let mut cache_hit_304 = false;
+    let cache_fresh = !cached_payload.is_empty()
+        && now_ms.saturating_sub(last_synced_at) < CVE_CACHE_TTL_MS;
 
-    let payload_json = if offline {
+    let payload_json = if offline || cache_fresh {
         if cached_payload.is_empty() {
             return Ok(CveRunStats::default());
         }
@@ -138,6 +143,9 @@ pub async fn run_cve_check_once(
         let mut req = client.get(SECURITY_TRACKER_URL);
         if let Some(ref etag) = cached_etag {
             req = req.header(IF_NONE_MATCH, etag);
+        }
+        if let Some(ref last_mod) = cached_last_mod {
+            req = req.header(IF_MODIFIED_SINCE, last_mod);
         }
 
         match req.send().await {

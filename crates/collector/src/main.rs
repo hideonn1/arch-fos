@@ -39,7 +39,7 @@ use crate::rules_engine::{HotRuleStore, sync_and_evaluate_rules};
 use crate::services::run_services_once;
 use crate::threat_intel::run_threat_intel_once;
 
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -273,6 +273,9 @@ async fn run_collection_cycle(
         Err(err) => warn!(error = %err, "retention job failed"),
     }
 
+    // Release fragmented free heap pages from ALPM/JSON bursts back to the OS before recording RSS.
+    trim_allocator_heap();
+
     let latency_ms = i64::try_from(cycle_start.elapsed().as_millis()).unwrap_or(i64::MAX);
     let stale_threshold_ms = i64::try_from(cfg.interval_secs.max(10) * 3 * 1000).unwrap_or(900_000);
     if let Err(err) =
@@ -281,6 +284,20 @@ async fn run_collection_cycle(
         warn!(error = %err, "failed to record collector health");
     }
 }
+
+#[cfg(target_env = "gnu")]
+fn trim_allocator_heap() {
+    // SAFETY: glibc `malloc_trim(0)` is thread-safe and returns free arena pages to the kernel.
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> libc::c_int;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn trim_allocator_heap() {}
 
 fn current_unix_ms() -> i64 {
     SystemTime::now()

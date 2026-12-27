@@ -13,6 +13,9 @@ StateDirectoryMode=0750
 RuntimeDirectory=arch-fos
 RuntimeDirectoryMode=0750
 ExecStart=/usr/bin/arch-fos-collector --db-path /var/lib/arch-fos/arch-fos.db --control-socket /run/arch-fos/collector.sock --rules-dir /etc/arch-fos/rules
+# Cap glibc malloc arenas so periodic ALPM/JSON bursts don't fragment across dozens of arenas
+Environment=MALLOC_ARENA_MAX=2
+MemoryHigh=256M
 # Optional: use `systemctl edit arch-fos-collector.service` with Environment=ARCH_FOS_ABUSECH_AUTH_KEY=<key> to enable URLhaus v2 export
 Restart=on-failure
 RestartSec=5s
